@@ -43,7 +43,13 @@ const QUOTA_RESET_DURATION_PATTERN = /resets?\s+in\s+((?:\d+\s*[dhms]\s*)+)/i;
 const DEFAULT_GEMINI_QUOTA_COOLDOWN_MS = 15 * 60 * 1000;
 const MIN_GEMINI_QUOTA_COOLDOWN_MS = 30 * 1000;
 const MAX_GEMINI_QUOTA_COOLDOWN_MS = 7 * 24 * 60 * 60 * 1000;
+const GEMINI_QUOTA_REPROBE_INTERVAL_MS = 30 * 60 * 1000;
 const EFFORT_ORDER = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"] as const;
+
+interface GeminiQuotaCooldown {
+  until: number;
+  recordedAt: number;
+}
 
 export function isGeminiIndividualQuotaError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
@@ -77,11 +83,18 @@ function geminiModelVendorFamily(modelId: string | undefined): string {
   return "";
 }
 
-function isSelectableGeminiFallback(entry: CodexModel, vendorFamily: string): boolean {
+function isSelectableAntigravityFallback(entry: CodexModel): boolean {
   if (modelEngine(entry) !== "gemini") return false;
   if (/\borchestrator\b/i.test(entry.model) || /\borchestrator\b/i.test(entry.displayName)) return false;
-  if (!vendorFamily) return false;
-  return entry.model.toLowerCase().startsWith(vendorFamily);
+  return Boolean(geminiModelVendorFamily(entry.model));
+}
+
+function prioritizeDefaultModel(models: CodexModel[], defaultModelId: string | undefined): CodexModel[] {
+  if (!defaultModelId || models.length <= 1) return models;
+  const preferred = models.find(entry => entry.model.toLowerCase() === defaultModelId);
+  return preferred
+    ? [preferred, ...models.filter(entry => entry.model !== preferred.model)]
+    : models;
 }
 
 export function selectGeminiQuotaFallbackModels(
@@ -92,19 +105,22 @@ export function selectGeminiQuotaFallbackModels(
   const requestedFamily = findCatalogModel(catalog.models, requestedModel)?.model.model ?? requestedModel;
   const requestedLower = requestedFamily?.trim().toLowerCase();
   const vendorFamily = geminiModelVendorFamily(requestedFamily);
+  if (!vendorFamily) return [];
+
   const eligible = catalog.models.filter(entry =>
-    isSelectableGeminiFallback(entry, vendorFamily) && entry.model.toLowerCase() !== requestedLower
+    isSelectableAntigravityFallback(entry) && entry.model.toLowerCase() !== requestedLower
   );
   if (!eligible.length) return [];
 
   const antigravitySource = catalog.sources?.find(source => source.engine === "gemini");
   const defaultModelId = (antigravitySource?.defaultModel ?? catalog.defaultModel)?.trim().toLowerCase();
-  const preferred = defaultModelId
-    ? eligible.find(entry => entry.model.toLowerCase() === defaultModelId)
-    : undefined;
-  return preferred
-    ? [preferred, ...eligible.filter(entry => entry.model !== preferred.model)]
-    : eligible;
+  const sameVendor = eligible.filter(entry => entry.model.toLowerCase().startsWith(vendorFamily));
+  const otherVendor = eligible.filter(entry => !entry.model.toLowerCase().startsWith(vendorFamily));
+
+  return [
+    ...prioritizeDefaultModel(sameVendor, defaultModelId),
+    ...prioritizeDefaultModel(otherVendor, defaultModelId)
+  ];
 }
 
 function resolveCompatibleReasoningEffort(target: CodexModel, requestedEffort?: string): string | undefined {
@@ -130,7 +146,7 @@ export class AgentService {
   private activeProvider: AgentProvider | null = null;
   private detectionPromise: Promise<AgentProvider | null> | null = null;
   private readonly executionControllers = new Set<AbortController>();
-  private readonly geminiQuotaCooldowns = new Map<string, number>();
+  private readonly geminiQuotaCooldowns = new Map<string, GeminiQuotaCooldown>();
   private shutdownRequested = false;
 
   cancelAllExecutions(): void {
@@ -386,12 +402,13 @@ export class AgentService {
 
       const triedFamilies = new Set<string>();
       let activeOptions = resolved;
-      let activeFamily = effectiveEngine === "gemini"
+      const initialFamily = effectiveEngine === "gemini"
         ? this.resolveGeminiFamilyId(prefetchedCatalog, activeOptions.profile?.model ?? activeOptions.model ?? options.model)
         : undefined;
+      let activeFamily = initialFamily;
 
       if (effectiveEngine === "gemini" && prefetchedCatalog && activeFamily && this.isGeminiModelInQuotaCooldown(activeFamily)) {
-        const proactiveFallback = this.pickNextGeminiFallback(prefetchedCatalog, activeFamily, triedFamilies);
+        const proactiveFallback = this.pickNextGeminiFallback(prefetchedCatalog, initialFamily, triedFamilies, false);
         if (proactiveFallback) {
           const notice = `Quota temporairement épuisé sur ${activeFamily}, bascule vers ${proactiveFallback.model}…`;
           options.onProgress?.(notice);
@@ -412,6 +429,9 @@ export class AgentService {
         if (activeOptions.profile) options.onProfile?.(activeOptions.profile);
         try {
           const result = await provider.ask(prompt, { ...activeOptions, configuration });
+          if (effectiveEngine === "gemini") {
+            this.clearGeminiModelQuotaCooldown(activeFamily);
+          }
           return {
             ...result,
             ...(activeOptions.profile ? {
@@ -433,7 +453,12 @@ export class AgentService {
           if (activeFamily) {
             this.markGeminiModelQuotaExhausted(activeFamily, error);
           }
-          const nextModel = this.pickNextGeminiFallback(prefetchedCatalog, activeFamily ?? options.model, triedFamilies);
+          const nextModel = this.pickNextGeminiFallback(
+            prefetchedCatalog,
+            initialFamily ?? activeFamily ?? options.model,
+            triedFamilies,
+            true
+          );
           if (!nextModel) {
             throw error;
           }
@@ -472,28 +497,51 @@ export class AgentService {
 
   private isGeminiModelInQuotaCooldown(modelId: string): boolean {
     const key = modelId.trim().toLowerCase();
-    const until = this.geminiQuotaCooldowns.get(key);
-    if (until === undefined) return false;
-    if (until > this.now()) return true;
+    const entry = this.geminiQuotaCooldowns.get(key);
+    if (!entry) return false;
+    if (entry.until > this.now()) return true;
     this.geminiQuotaCooldowns.delete(key);
     return false;
+  }
+
+  private canReprobeCooledDownGeminiModel(modelId: string): boolean {
+    const key = modelId.trim().toLowerCase();
+    const entry = this.geminiQuotaCooldowns.get(key);
+    if (!entry) return true;
+    const now = this.now();
+    if (entry.until <= now) {
+      this.geminiQuotaCooldowns.delete(key);
+      return true;
+    }
+    return now - entry.recordedAt >= GEMINI_QUOTA_REPROBE_INTERVAL_MS;
   }
 
   private markGeminiModelQuotaExhausted(modelId: string, error: unknown): void {
     const key = modelId.trim().toLowerCase();
     if (!key) return;
-    this.geminiQuotaCooldowns.set(key, this.now() + parseGeminiQuotaResetMs(error));
+    const now = this.now();
+    this.geminiQuotaCooldowns.set(key, {
+      until: now + parseGeminiQuotaResetMs(error),
+      recordedAt: now
+    });
+  }
+
+  private clearGeminiModelQuotaCooldown(modelId: string | undefined): void {
+    const key = modelId?.trim().toLowerCase();
+    if (key) this.geminiQuotaCooldowns.delete(key);
   }
 
   private pickNextGeminiFallback(
     catalog: CodexModelCatalog,
     requestedModel: string | undefined,
-    triedFamilies: ReadonlySet<string>
+    triedFamilies: ReadonlySet<string>,
+    allowReprobe: boolean
   ): CodexModel | undefined {
-    return selectGeminiQuotaFallbackModels(catalog, requestedModel).find(candidate => {
-      const key = candidate.model.toLowerCase();
-      return !triedFamilies.has(key) && !this.isGeminiModelInQuotaCooldown(candidate.model);
-    });
+    const candidates = selectGeminiQuotaFallbackModels(catalog, requestedModel)
+      .filter(candidate => !triedFamilies.has(candidate.model.toLowerCase()));
+    const available = candidates.find(candidate => !this.isGeminiModelInQuotaCooldown(candidate.model));
+    if (available || !allowReprobe) return available;
+    return candidates.find(candidate => this.canReprobeCooledDownGeminiModel(candidate.model));
   }
 
   private async buildGeminiFallbackExecutionOptions(

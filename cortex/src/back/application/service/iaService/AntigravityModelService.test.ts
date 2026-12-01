@@ -256,21 +256,21 @@ test("detects Antigravity individual model quota errors and parses reset duratio
   assert.equal(isGeminiIndividualQuotaError(new Error("Gemini execution failed.")), false);
 });
 
-test("selects same-family non-orchestrator Antigravity fallback models preferring default", () => {
+test("selects same-family Antigravity fallback models first, then other capable Antigravity families, preferring default", () => {
   const outputWithHydrogen = `${REAL_AGY_OUTPUT}\ngemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\ngemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)\nclaude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)`;
   const catalog = parseAntigravityModelOutput(outputWithHydrogen, { cliVersion: "1.5.18" });
 
   assert.deepEqual(
     selectGeminiQuotaFallbackModels(catalog, "gemini-4-hydrogen").map(m => m.model),
-    ["gemini-4-neon", "gemini-4-argon", "gemini-3.8-flash"]
+    ["gemini-4-neon", "gemini-4-argon", "gemini-3.8-flash", "claude-opus-5-5", "claude-sonnet-5-5"]
   );
   assert.deepEqual(
     selectGeminiQuotaFallbackModels(catalog, "gemini-4-neon").map(m => m.model),
-    ["gemini-4-argon", "gemini-3.8-flash", "gemini-4-hydrogen"]
+    ["gemini-4-argon", "gemini-3.8-flash", "gemini-4-hydrogen", "claude-opus-5-5", "claude-sonnet-5-5"]
   );
   assert.deepEqual(
     selectGeminiQuotaFallbackModels(catalog, "claude-opus-5-5").map(m => m.model),
-    ["claude-sonnet-5-5"]
+    ["claude-sonnet-5-5", "gemini-4-neon", "gemini-4-argon", "gemini-3.8-flash", "gemini-4-hydrogen"]
   );
 });
 
@@ -406,4 +406,110 @@ test("AgentService falls back to another Gemini model on individual quota, clamp
   assert.deepEqual(attempts, [
     { model: "gemini-4-hydrogen-high", effort: "high", sessionId: undefined }
   ]);
+});
+
+test("AgentService falls back across Antigravity families, clears cooldown on success, and reprobes after early quota reset", async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "cortex-agy-cross-quota-"));
+  t.after(async () => { await rm(dir, { recursive: true, force: true }); });
+
+  const catalogOutput = [
+    "gemini-4-neon-high\tGemini 4 Neon (High)",
+    "gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)",
+    "claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)",
+    "gpt-oss-120b-medium\tGPT-OSS 120B (Medium)"
+  ].join("\n");
+
+  const agyModels = new AntigravityModelService(dir, async () =>
+    parseAntigravityModelOutput(catalogOutput, { cliVersion: "1.5.20" })
+  );
+
+  let currentTime = Date.parse("2026-11-28T03:10:00Z");
+  const exhausted = new Set<string>(["gemini-4-hydrogen", "gemini-4-neon"]);
+  const attempts: string[] = [];
+
+  const service = new AgentService(
+    [{
+      engine: "gemini",
+      label: "Gemini",
+      isAvailable: async () => true,
+      ask: async (_prompt, options: AgentExecutionOptions = {}) => {
+        attempts.push(options.model ?? "");
+        const family = (options.model ?? "").replace(/-(?:low|medium|high|xhigh)$/i, "");
+        if (exhausted.has(family)) {
+          throw new Error("Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 124h0m0s.");
+        }
+        return { answer: `ok:${options.model}`, sessionId: `sess-${attempts.length}` };
+      }
+    }],
+    new AgentConfigurationService(path.join(dir, "config.json")),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    agyModels,
+    () => currentTime
+  );
+
+  // 1. When all gemini-* models hit quota, falls back to claude-sonnet-5-5 (not gpt-oss-120b).
+  const crossVendor = await service.execute("gemini", "Collect news", {
+    model: "gemini-4-hydrogen",
+    reasoningEffort: "high",
+    persistSession: true,
+    workingDirectory: dir
+  });
+  assert.equal(crossVendor.answer, "ok:claude-sonnet-5-5-high");
+  assert.equal(crossVendor.profile?.model, "claude-sonnet-5-5");
+  assert.deepEqual(attempts, ["gemini-4-hydrogen-high", "gemini-4-neon-high", "claude-sonnet-5-5-high"]);
+
+  // 2. If all capable Antigravity models are exhausted, immediate retry (<30 min) does not spam fallbacks.
+  exhausted.add("claude-sonnet-5-5");
+  attempts.length = 0;
+  await assert.rejects(
+    service.execute("gemini", "Blocked call", {
+      model: "gemini-4-hydrogen",
+      reasoningEffort: "high",
+      persistSession: true,
+      workingDirectory: dir
+    }),
+    /Individual quota reached/
+  );
+  assert.deepEqual(attempts, ["claude-sonnet-5-5-high"]);
+
+  attempts.length = 0;
+  currentTime += 5 * 60 * 1000;
+  await assert.rejects(
+    service.execute("gemini", "Still cooling down", {
+      model: "gemini-4-hydrogen",
+      reasoningEffort: "high",
+      persistSession: true,
+      workingDirectory: dir
+    }),
+    /Individual quota reached/
+  );
+  assert.deepEqual(attempts, ["gemini-4-hydrogen-high"]);
+
+  // 3. After an early quota reset on Neon (>30 min later, well before 124h), reactive reprobe recovers and clears Neon's cooldown.
+  exhausted.delete("gemini-4-neon");
+  currentTime += 35 * 60 * 1000;
+  attempts.length = 0;
+  const reprobed = await service.execute("gemini", "After early reset", {
+    model: "gemini-4-hydrogen",
+    reasoningEffort: "high",
+    persistSession: true,
+    workingDirectory: dir
+  });
+  assert.equal(reprobed.answer, "ok:gemini-4-neon-high");
+  assert.equal(reprobed.profile?.model, "gemini-4-neon");
+  assert.deepEqual(attempts, ["gemini-4-hydrogen-high", "gemini-4-neon-high"]);
+
+  // 4. Because Neon succeeded, its cooldown is cleared and subsequent calls proactively go straight to Neon.
+  attempts.length = 0;
+  const nextCall = await service.execute("gemini", "Follow-up", {
+    model: "gemini-4-hydrogen",
+    reasoningEffort: "high",
+    persistSession: true,
+    workingDirectory: dir
+  });
+  assert.equal(nextCall.answer, "ok:gemini-4-neon-high");
+  assert.deepEqual(attempts, ["gemini-4-neon-high"]);
 });
