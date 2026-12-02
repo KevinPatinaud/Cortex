@@ -38,7 +38,8 @@ export interface AgentStatus {
   error: string | null;
 }
 
-const GEMINI_INDIVIDUAL_QUOTA_PATTERN = /\b(?:individual|model)\s+quota\s+(?:reached|exceeded|exhausted)\b/i;
+const GEMINI_THIRD_PARTY_QUOTA_PATTERN = /\bthird[- ]party\s+quota\s+(?:reached|exceeded|exhausted)\b/i;
+const GEMINI_INDIVIDUAL_QUOTA_PATTERN = /\b(?:individual|model|third[- ]party)\s+quota\s+(?:reached|exceeded|exhausted)\b/i;
 const QUOTA_RESET_DURATION_PATTERN = /resets?\s+in\s+((?:\d+\s*[dhms]\s*)+)/i;
 const DEFAULT_GEMINI_QUOTA_COOLDOWN_MS = 15 * 60 * 1000;
 const MIN_GEMINI_QUOTA_COOLDOWN_MS = 30 * 1000;
@@ -49,6 +50,11 @@ const EFFORT_ORDER = ["none", "minimal", "low", "medium", "high", "xhigh", "max"
 interface GeminiQuotaCooldown {
   until: number;
   recordedAt: number;
+}
+
+export function isGeminiThirdPartyQuotaError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  return GEMINI_THIRD_PARTY_QUOTA_PATTERN.test(message);
 }
 
 export function isGeminiIndividualQuotaError(error: unknown): boolean {
@@ -450,8 +456,8 @@ export class AgentService {
           ) {
             throw error;
           }
-          if (activeFamily) {
-            this.markGeminiModelQuotaExhausted(activeFamily, error);
+          if (activeFamily || isGeminiThirdPartyQuotaError(error)) {
+            this.markGeminiModelQuotaExhausted(activeFamily, error, prefetchedCatalog);
           }
           const nextModel = this.pickNextGeminiFallback(
             prefetchedCatalog,
@@ -516,14 +522,27 @@ export class AgentService {
     return now - entry.recordedAt >= GEMINI_QUOTA_REPROBE_INTERVAL_MS;
   }
 
-  private markGeminiModelQuotaExhausted(modelId: string, error: unknown): void {
-    const key = modelId.trim().toLowerCase();
-    if (!key) return;
+  private markGeminiModelQuotaExhausted(
+    modelId: string | undefined,
+    error: unknown,
+    catalog?: CodexModelCatalog
+  ): void {
     const now = this.now();
-    this.geminiQuotaCooldowns.set(key, {
+    const cooldown: GeminiQuotaCooldown = {
       until: now + parseGeminiQuotaResetMs(error),
       recordedAt: now
-    });
+    };
+    const key = modelId?.trim().toLowerCase();
+    if (key) {
+      this.geminiQuotaCooldowns.set(key, cooldown);
+    }
+    if (catalog && isGeminiThirdPartyQuotaError(error)) {
+      for (const entry of catalog.models) {
+        if (!isSelectableAntigravityFallback(entry)) continue;
+        if (geminiModelVendorFamily(entry.model) === "gemini-") continue;
+        this.geminiQuotaCooldowns.set(entry.model.trim().toLowerCase(), { ...cooldown });
+      }
+    }
   }
 
   private clearGeminiModelQuotaCooldown(modelId: string | undefined): void {

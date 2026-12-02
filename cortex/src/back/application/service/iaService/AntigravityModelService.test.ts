@@ -12,6 +12,7 @@ import { CodexModelService } from "./CodexModelService.ts";
 import {
   AgentService,
   isGeminiIndividualQuotaError,
+  isGeminiThirdPartyQuotaError,
   parseGeminiQuotaResetMs,
   selectGeminiQuotaFallbackModels
 } from "./AgentService.ts";
@@ -250,9 +251,19 @@ test("detects Antigravity individual model quota errors and parses reset duratio
   assert.equal(parseGeminiQuotaResetMs(new Error("Model quota exceeded. Resets in 2d4h.")), ((2 * 86400) + (4 * 3600)) * 1000);
 
   assert.equal(isGeminiIndividualQuotaError(new Error("Individual quota reached.")), true);
+  assert.equal(isGeminiThirdPartyQuotaError(new Error("Individual quota reached.")), false);
   assert.equal(parseGeminiQuotaResetMs(new Error("Individual quota reached.")), 15 * 60 * 1000);
 
+  const thirdPartyError = new Error("Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 4h53m14s.");
+  assert.equal(isGeminiIndividualQuotaError(thirdPartyError), true);
+  assert.equal(isGeminiThirdPartyQuotaError(thirdPartyError), true);
+  assert.equal(parseGeminiQuotaResetMs(thirdPartyError), ((4 * 3600) + (53 * 60) + 14) * 1000);
+
+  assert.equal(isGeminiIndividualQuotaError(new Error("Third party quota exceeded. Resets in 30m.")), true);
+  assert.equal(isGeminiThirdPartyQuotaError(new Error("Third party quota exceeded. Resets in 30m.")), true);
+
   assert.equal(isGeminiIndividualQuotaError(new Error("authentication failed or timed out")), false);
+  assert.equal(isGeminiThirdPartyQuotaError(new Error("authentication failed or timed out")), false);
   assert.equal(isGeminiIndividualQuotaError(new Error("Gemini execution failed.")), false);
 });
 
@@ -512,4 +523,92 @@ test("AgentService falls back across Antigravity families, clears cooldown on su
   });
   assert.equal(nextCall.answer, "ok:gemini-4-neon-high");
   assert.deepEqual(attempts, ["gemini-4-neon-high"]);
+});
+
+test("AgentService cools down all third-party models and switches straight to Gemini on third-party quota exhaustion", async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "cortex-agy-third-party-quota-"));
+  t.after(async () => { await rm(dir, { recursive: true, force: true }); });
+
+  const catalogOutput = [
+    "gemini-4-neon-high\tGemini 4 Neon (High)",
+    "gemini-4-carbon-high\tGemini 4 Carbon (High)",
+    "claude-opus-5-5-high\tClaude Opus 5.5 (High)",
+    "claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)"
+  ].join("\n");
+
+  const agyModels = new AntigravityModelService(dir, async () =>
+    parseAntigravityModelOutput(catalogOutput, { cliVersion: "1.5.20" })
+  );
+
+  let currentTime = Date.parse("2026-12-02T03:07:00Z");
+  let thirdPartyExhausted = true;
+  const attempts: string[] = [];
+
+  const service = new AgentService(
+    [{
+      engine: "gemini",
+      label: "Gemini",
+      isAvailable: async () => true,
+      ask: async (_prompt, options: AgentExecutionOptions = {}) => {
+        attempts.push(options.model ?? "");
+        if (thirdPartyExhausted && options.model?.startsWith("claude-")) {
+          throw new Error("Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 4h53m14s.");
+        }
+        return { answer: `ok:${options.model}`, sessionId: `sess-${attempts.length}` };
+      }
+    }],
+    new AgentConfigurationService(path.join(dir, "config.json")),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    agyModels,
+    () => currentTime
+  );
+
+  // 1. Third-party quota on claude-sonnet-5-5 skips claude-opus-5-5 and jumps straight to gemini-4-neon.
+  const first = await service.execute("gemini", "Write article 1", {
+    model: "claude-sonnet-5-5",
+    reasoningEffort: "high",
+    persistSession: true,
+    workingDirectory: dir
+  });
+  assert.equal(first.answer, "ok:gemini-4-neon-high");
+  assert.equal(first.profile?.model, "gemini-4-neon");
+  assert.deepEqual(attempts, ["claude-sonnet-5-5-high", "gemini-4-neon-high"]);
+
+  // 2. Subsequent requests for claude-sonnet-5-5 or claude-opus-5-5 proactively bypass both third-party models.
+  attempts.length = 0;
+  const second = await service.execute("gemini", "Write article 2", {
+    model: "claude-sonnet-5-5",
+    reasoningEffort: "high",
+    persistSession: true,
+    workingDirectory: dir
+  });
+  assert.equal(second.answer, "ok:gemini-4-neon-high");
+  assert.deepEqual(attempts, ["gemini-4-neon-high"]);
+
+  attempts.length = 0;
+  const third = await service.execute("gemini", "Write article 3", {
+    model: "claude-opus-5-5",
+    reasoningEffort: "high",
+    persistSession: true,
+    workingDirectory: dir
+  });
+  assert.equal(third.answer, "ok:gemini-4-neon-high");
+  assert.deepEqual(attempts, ["gemini-4-neon-high"]);
+
+  // 3. After the 4h53m14s reset window expires, claude-sonnet-5-5 is used again.
+  thirdPartyExhausted = false;
+  currentTime += ((4 * 3600) + (53 * 60) + 15) * 1000;
+  attempts.length = 0;
+  const recovered = await service.execute("gemini", "Write article 4", {
+    model: "claude-sonnet-5-5",
+    reasoningEffort: "high",
+    persistSession: true,
+    workingDirectory: dir
+  });
+  assert.equal(recovered.answer, "ok:claude-sonnet-5-5-high");
+  assert.equal(recovered.profile?.model, "claude-sonnet-5-5");
+  assert.deepEqual(attempts, ["claude-sonnet-5-5-high"]);
 });
