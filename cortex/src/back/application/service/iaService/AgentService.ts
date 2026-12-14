@@ -406,6 +406,7 @@ export class AgentService {
         };
       }
 
+      const allowModelFallback = effectiveEngine === "gemini" && options.allowModelFallback !== false;
       const triedFamilies = new Set<string>();
       let activeOptions = resolved;
       const initialFamily = effectiveEngine === "gemini"
@@ -413,7 +414,7 @@ export class AgentService {
         : undefined;
       let activeFamily = initialFamily;
 
-      if (effectiveEngine === "gemini" && prefetchedCatalog && activeFamily && this.isGeminiModelInQuotaCooldown(activeFamily)) {
+      if (allowModelFallback && prefetchedCatalog && activeFamily && this.isGeminiModelInQuotaCooldown(activeFamily)) {
         const proactiveFallback = this.pickNextGeminiFallback(prefetchedCatalog, initialFamily, triedFamilies, false);
         if (proactiveFallback) {
           const notice = `Quota temporairement épuisé sur ${activeFamily}, bascule vers ${proactiveFallback.model}…`;
@@ -449,7 +450,7 @@ export class AgentService {
           };
         } catch (error) {
           if (
-            effectiveEngine !== "gemini" ||
+            !allowModelFallback ||
             options.signal?.aborted ||
             !prefetchedCatalog ||
             !isGeminiIndividualQuotaError(error)

@@ -77,6 +77,12 @@ export function ExecutionQualityPanel({ projectId }: { projectId: string }) {
           <option value="">{t("quality.inherit")}</option>
           {[...new Set([...(draft.defaultReasoningEffort || defaultMatch?.matchedEffort ? [draft.defaultReasoningEffort || defaultMatch!.matchedEffort!] : []), ...(selectedModel?.reasoningEfforts ?? [])])].map(effort => <option key={effort} value={effort}>{effort}</option>)}
         </select></label>
+        {settings.catalog?.sources?.some(source => source.engine === "gemini" && source.available) && (
+          <label className="execution-quality__checkbox">
+            <input type="checkbox" checked={draft.allowModelFallback !== false} onChange={e => change({ allowModelFallback: e.target.checked })} />
+            {t("quality.allowModelFallback")}
+          </label>
+        )}
         <label>{t("quality.resultMode")}<select value={draft.resultMode ?? "separate"} onChange={e => change({ resultMode: e.target.value as ExecutionPolicy["resultMode"] })}>
           <option value="separate">{t("quality.separate")}</option><option value="integrated">{t("quality.integrated")}</option>
         </select></label>

@@ -19,6 +19,7 @@ export interface AgentExecutionOptions {
   executionLabel?: string;
   executionKey?: string;
   purpose?: "mission" | "interpretation";
+  allowModelFallback?: boolean;
   delegation?: "none" | "bounded";
   onProfile?: (profile: ExecutionProfile) => void;
   /** A new usage delta for this invocation, not a cumulative session snapshot. */

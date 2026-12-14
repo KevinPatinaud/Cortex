@@ -1243,6 +1243,7 @@ export class AgentUseCase {
                 ...((agent.reasoningEffort || policy?.defaultReasoningEffort)
                   ? { reasoningEffort: agent.reasoningEffort || policy?.defaultReasoningEffort } : {}),
                 delegation: policy?.delegation ?? "none",
+                ...(policy?.allowModelFallback === false ? { allowModelFallback: false } : {}),
                 ...(twoPhase ? { purpose: "mission" as const } : {}),
                 persistSession: true,
                 ...(!twoPhase ? { outputSchema: responseSchema } : {}),
@@ -2335,10 +2336,12 @@ export class AgentUseCase {
       // Use a model explicitly configured by the project instead of an unrelated
       // machine default, which may not be supported by this engine installation.
       const analysisAgent = [...agents].sort((left, right) => left.id.localeCompare(right.id)).find(agent => agent.model);
+      const policy = await this.executionQuality?.getPolicy(projectId);
       const result = await this.agentService.execute(
         engine,
         this.createAgentWorkflowPrompt(instructions, agents),
         {
+          ...(policy?.allowModelFallback === false ? { allowModelFallback: false } : {}),
           ...(analysisAgent?.model ? { model: analysisAgent.model } : {}),
           ...(analysisAgent?.reasoningEffort ? { reasoningEffort: analysisAgent.reasoningEffort } : {}),
           persistSession: false,

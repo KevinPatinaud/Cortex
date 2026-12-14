@@ -38,6 +38,9 @@ export class ExecutionQualityService {
       if (typeof v[key] !== "string" || v[key].length > max) throw new ValidationError(`Champ invalide : ${key}.`);
       return v[key].trim();
     };
+    if (v.allowModelFallback !== undefined && typeof v.allowModelFallback !== "boolean") {
+      throw new ValidationError("Le réglage du modèle de secours doit être un booléen.");
+    }
     const workspaceDirectory = text("workspaceDirectory");
     const resultMode = v.resultMode ?? "separate";
     const interpretationModel = v.interpretationModel ?? "";
@@ -66,8 +69,11 @@ export class ExecutionQualityService {
       resumeUnfinished: v.resumeUnfinished, acceptanceCriteria: [...v.acceptanceCriteria] as string[],
       preflightChecks: (v.preflightChecks as ExecutionPolicy["checks"]).map(c => ({ label: c.label, command: c.command, args: [...c.args] })),
       checks: (v.checks as ExecutionPolicy["checks"]).map(c => ({ label: c.label, command: c.command, args: [...c.args] })) };
-    await this.configuration.update<Configuration>(c => ({ ...c,
-      executionPolicies: { ...c.executionPolicies, [projectId]: policy } }));
+    await this.configuration.update<Configuration>(c => {
+      const allowModelFallback = v.allowModelFallback ?? c.executionPolicies?.[projectId]?.allowModelFallback;
+      if (typeof allowModelFallback === "boolean") policy.allowModelFallback = allowModelFallback;
+      return { ...c, executionPolicies: { ...c.executionPolicies, [projectId]: policy } };
+    });
     return policy;
   }
 

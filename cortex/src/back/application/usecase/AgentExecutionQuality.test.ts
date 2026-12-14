@@ -53,6 +53,22 @@ async function fixture(t: test.TestContext, ask: (prompt: string, options: Agent
   return { directory, project, quality, storage, useCase: restart(), service, restart, configurationFile };
 }
 
+test("a project keeps its strict model policy through an execution and a legacy settings save", async t => {
+  const fallbacks: Array<boolean | undefined> = [];
+  const f = await fixture(t, async (_prompt, options) => {
+    fallbacks.push(options.allowModelFallback);
+    return result(options);
+  });
+  const basePolicy = { ...DEFAULT_EXECUTION_POLICY, resultMode: "integrated" };
+  await f.quality.savePolicy(f.project.id, { ...basePolicy, allowModelFallback: false });
+  await f.quality.savePolicy(f.project.id, basePolicy);
+
+  await f.useCase.runWorkflow(f.project.id);
+
+  assert.deepEqual(fallbacks, [false]);
+  assert.equal((await f.quality.getPolicy("another-project")).allowModelFallback, undefined);
+});
+
 async function sharedWorkspace(f: Awaited<ReturnType<typeof fixture>>, verify: ConstructorParameters<typeof ExecutionWorkspaceGuard>[2] = async () => {}) {
   const configuration = JSON.parse(await readFile(f.configurationFile, "utf8"));
   configuration.executionWorkspaces = [{ id: "shared", directory: f.project.directoryPath, projectIds: [f.project.id, "other"], git: { branch: "main", remote: "origin" } }];

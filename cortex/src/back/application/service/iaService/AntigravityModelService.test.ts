@@ -566,6 +566,17 @@ test("AgentService cools down all third-party models and switches straight to Ge
     () => currentTime
   );
 
+  const strictOptions = {
+    model: "claude-sonnet-5-5",
+    reasoningEffort: "high",
+    persistSession: true,
+    workingDirectory: dir,
+    allowModelFallback: false
+  };
+  await assert.rejects(service.execute("gemini", "Strict model after quota rejection", strictOptions), /Third-party quota reached/);
+  assert.deepEqual(attempts, ["claude-sonnet-5-5-high"]);
+  attempts.length = 0;
+
   // 1. Third-party quota on claude-sonnet-5-5 skips claude-opus-5-5 and jumps straight to gemini-4-neon.
   const first = await service.execute("gemini", "Write article 1", {
     model: "claude-sonnet-5-5",
@@ -576,6 +587,10 @@ test("AgentService cools down all third-party models and switches straight to Ge
   assert.equal(first.answer, "ok:gemini-4-neon-high");
   assert.equal(first.profile?.model, "gemini-4-neon");
   assert.deepEqual(attempts, ["claude-sonnet-5-5-high", "gemini-4-neon-high"]);
+
+  attempts.length = 0;
+  await assert.rejects(service.execute("gemini", "Strict model while quota cooldown is cached", strictOptions), /Third-party quota reached/);
+  assert.deepEqual(attempts, ["claude-sonnet-5-5-high"]);
 
   // 2. Subsequent requests for claude-sonnet-5-5 or claude-opus-5-5 proactively bypass both third-party models.
   attempts.length = 0;

@@ -5,6 +5,7 @@ export interface ExecutionPolicy {
   workspaceDirectory: string;
   defaultModel: string;
   defaultReasoningEffort: string;
+  allowModelFallback?: boolean;
   delegation: "none" | "bounded";
   resumeUnfinished: boolean;
   acceptanceCriteria: string[];

@@ -78,6 +78,7 @@ export class ResultInterpretationService {
     try {
       return await this.agents.execute("codex", prompt, {
         purpose: "interpretation", model: policy.interpretationModel || missionProfile?.model || fallbackModel,
+        ...(policy.allowModelFallback === false ? { allowModelFallback: false } : {}),
         reasoningEffort: policy.interpretationReasoningEffort || "low", workingDirectory: directory,
         persistSession: false, readOnly: true, delegation: "none", outputSchema: schema, signal, onProgress, onProfile, onTrace, onUsage
       });
